@@ -2,6 +2,8 @@ from __future__ import print_function, absolute_import, division, generators, ne
 import sys
 import os.path
 import logging
+from copy import copy
+from threading import Lock
 
 import ply.yacc
 
@@ -9,9 +11,17 @@ from jsonpath_rw.jsonpath import *
 from jsonpath_rw.lexer import JsonPathLexer
 
 logger = logging.getLogger(__name__)
+_parser_lock = Lock()
+_default_parser = None
+
 
 def parse(string):
-    return JsonPathParser().parse(string)
+    global _default_parser
+    with _parser_lock:
+        if _default_parser is None:
+            _default_parser = JsonPathParser()
+    return _default_parser.parse(string)
+
 
 class JsonPathParser(object):
     '''
@@ -26,13 +36,27 @@ class JsonPathParser(object):
 
         self.debug = debug
         self.lexer_class = lexer_class or JsonPathLexer # Crufty but works around statefulness in PLY
+        self._parser_templates = {}
 
     def parse(self, string, lexer = None):
         lexer = lexer or self.lexer_class()
         return self.parse_token_stream(lexer.tokenize(string))
 
     def parse_token_stream(self, token_iterator, start_symbol='jsonpath'):
+        debug = self.debug
+        key = (start_symbol, bool(debug))
+        with _parser_lock:
+            parser_template = self._parser_templates.get(key)
+            if parser_template is None:
+                parser_template = self._build_parser(start_symbol, debug)
+                self._parser_templates[key] = parser_template
 
+        # PLY stores parse stacks and error state on the parser. Copy the
+        # template so each call has its own state while sharing the tables.
+        parser = copy(parser_template)
+        return parser.parse(lexer=IteratorToTokenStream(token_iterator))
+
+    def _build_parser(self, start_symbol, debug):
         # Since PLY has some crufty aspects and dumps files, we try to keep them local
         # However, we need to derive the name of the output Python file :-/
         output_directory = os.path.dirname(__file__)
@@ -43,16 +67,13 @@ class JsonPathParser(object):
         
         parsing_table_module = '_'.join([module_name, start_symbol, 'parsetab'])
 
-        # And we regenerate the parse table every time; it doesn't actually take that long!
-        new_parser = ply.yacc.yacc(module=self,
-                                   debug=self.debug,
-                                   tabmodule = parsing_table_module,
-                                   outputdir = output_directory,
-                                   write_tables=0,
-                                   start = start_symbol,
-                                   errorlog = logger)
-
-        return new_parser.parse(lexer = IteratorToTokenStream(token_iterator))
+        return ply.yacc.yacc(module=self,
+                             debug=debug,
+                             tabmodule=parsing_table_module,
+                             outputdir=output_directory,
+                             write_tables=0,
+                             start=start_symbol,
+                             errorlog=logger)
 
     # ===================== PLY Parser specification =====================
     
